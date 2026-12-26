@@ -1,3 +1,17 @@
+# Omarchy Health Watch — Catch desktop slowdowns with zero tokens
+
+> **Pain point:** Linux desktops slow down without telling you why. This zero-token local monitor watches health every 60 seconds and alerts in the status bar — no cloud, no AI quota.
+
+[English](#english) | [繁體中文](#zh-tw)
+
+**One-line install:** `git clone https://github.com/thorughbred78ai-svg/omarchy-health-watch && cd omarchy-health-watch && ./install.sh`
+
+**Ecosystem:** [Taiwan GIS AI](https://github.com/thorughbred78ai-svg/taiwan-gis-ai) · [Gov Data MCP](https://github.com/thorughbred78ai-svg/taiwan-gov-data-mcp) · [Showcase](https://thorughbred78ai-svg.github.io/)
+
+---
+
+<a id="zh-tw"></a>
+
 # omarchy-health-watch
 
 English | [繁體中文](README.zh-TW.md)
