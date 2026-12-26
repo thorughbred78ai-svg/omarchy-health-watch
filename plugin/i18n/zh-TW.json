@@ -1,0 +1,21 @@
+{
+  "title": "系統健康監控",
+  "level.ok": "正常",
+  "level.warn": "注意",
+  "level.crit": "異常",
+  "level.unknown": "尚無資料",
+  "updated": "更新於 %1",
+  "metrics.cpu_fan": "CPU %1°C  ·  NVMe %2°C  ·  風扇 %3 RPM",
+  "metrics.mem": "記憶體可用 %1 / %2 GiB (%3%)",
+  "metrics.swap": "Swap/zram %1 / %2 GiB (%3%)",
+  "metrics.psi": "PSI avg60  CPU %1%  ·  RAM %2%  ·  IO %3%",
+  "metrics.disk": "磁碟 %1  已用 %2%（剩餘 %3 GiB）",
+  "metrics.btrfs": "Btrfs 已配置 %1%  ·  預估可用 %2 GiB",
+  "metrics.failed": "失敗服務：system %1 · user %2",
+  "section.active": "目前異常",
+  "section.recent": "近期告警",
+  "none": "目前沒有異常或近期告警。",
+  "action.refresh": "立即檢查",
+  "action.ack": "清除提醒",
+  "hint.missing": "尚未建立狀態檔，請先執行 omarchy-health-watch --init。"
+}

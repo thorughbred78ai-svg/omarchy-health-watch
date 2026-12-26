@@ -1,0 +1,21 @@
+{
+  "title": "System Health",
+  "level.ok": "OK",
+  "level.warn": "Warning",
+  "level.crit": "Critical",
+  "level.unknown": "No Data",
+  "updated": "Updated %1",
+  "metrics.cpu_fan": "CPU %1°C  ·  NVMe %2°C  ·  Fan %3 RPM",
+  "metrics.mem": "RAM avail %1 / %2 GiB (%3%)",
+  "metrics.swap": "Swap/zram %1 / %2 GiB (%3%)",
+  "metrics.psi": "PSI avg60  CPU %1%  ·  RAM %2%  ·  IO %3%",
+  "metrics.disk": "Disk %1  %2% used (%3 GiB free)",
+  "metrics.btrfs": "Btrfs alloc %1%  ·  est. free %2 GiB",
+  "metrics.failed": "Failed units: system %1 · user %2",
+  "section.active": "Active Issues",
+  "section.recent": "Recent Alerts",
+  "none": "No active issues or recent alerts.",
+  "action.refresh": "Check Now",
+  "action.ack": "Clear Alerts",
+  "hint.missing": "Run omarchy-health-watch --init to populate state."
+}

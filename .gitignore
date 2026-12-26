@@ -1,0 +1,13 @@
+# Local runtime state and user config
+state.json
+config.json
+*.bak
+*.bak.*
+*.tmp
+__pycache__/
+*.pyc
+.env
+.env.*
+*.key
+*.pem
+*.png

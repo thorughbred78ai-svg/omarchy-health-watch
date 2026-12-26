@@ -1,0 +1,994 @@
+#!/usr/bin/env python3
+"""Zero-token local health monitor and desktop alert watcher for Omarchy.
+
+Checks:
+  1. New coredumps (coredumpctl)
+  2. Failed systemd units (system and --user)
+  3. New journal error entries (journalctl -p err) with keyword elevation
+  4. PSI pressure stall averages (/proc/pressure/{cpu,memory,io})
+  5. Available RAM & swap/zram usage (/proc/meminfo) + top RSS processes
+  6. CPU / NVMe temperature & ThinkPad fan sanity (sensors -j)
+  7. Disk usage & btrfs chunk/free space (df + btrfs filesystem usage)
+
+Designed to run via systemd --user timer every 60 seconds with cooldown
+deduplication, sustain counters, and zero AI/API token cost.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import datetime as dt
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+CONFIG_PATH = Path.home() / ".config/omarchy-health-watch/config.json"
+STATE_PATH = Path.home() / ".local/state/omarchy-health-watch/state.json"
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "cooldown_seconds": {
+        "coredump": 300,
+        "failed_unit": 1800,
+        "journal_err": 600,
+        "journal_critical": 180,
+        "psi": 900,
+        "memory": 600,
+        "swap": 900,
+        "temp": 600,
+        "fan": 900,
+        "disk": 3600,
+        "btrfs": 3600,
+    },
+    "thresholds": {
+        "psi_cpu_some_avg60": 40.0,
+        "psi_mem_some_avg60": 10.0,
+        "psi_mem_full_avg60": 5.0,
+        "psi_io_some_avg60": 25.0,
+        "psi_io_full_avg60": 15.0,
+        "mem_avail_warn_pct": 15.0,
+        "mem_avail_crit_pct": 8.0,
+        "swap_used_warn_pct": 80.0,
+        "cpu_temp_warn_c": 85.0,
+        "cpu_temp_crit_c": 92.0,
+        "nvme_temp_warn_c": 65.0,
+        "nvme_temp_crit_c": 75.0,
+        "fan_zero_temp_c": 75.0,
+        "disk_used_warn_pct": 80.0,
+        "disk_used_crit_pct": 90.0,
+        "btrfs_alloc_warn_pct": 92.0,
+        "btrfs_free_est_warn_gib": 10.0,
+    },
+    "sustain_checks": {
+        "psi": 2,
+        "temp_warn": 2,
+        "fan_zero": 3,
+    },
+    "disk_paths": ["/", "/home"],
+    "journal_critical_keywords": [
+        "oom-kill",
+        "out of memory",
+        "i/o error",
+        "btrfs",
+        "nvme",
+        "hardware error",
+        "machine check",
+        "thermal",
+        "segfault",
+        "refusing",
+        "read-only file system",
+    ],
+    "journal_ignore_patterns": [
+        "can't get value of subfeature",
+    ],
+    "enable_notifications": True,
+}
+
+C_ENV = {**os.environ, "LC_ALL": "C", "LANG": "C"}
+
+
+def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    result = copy.deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = deep_merge(result[key], value)
+        else:
+            result[key] = value
+    return result
+
+
+def load_config() -> dict[str, Any]:
+    if not CONFIG_PATH.exists():
+        return copy.deepcopy(DEFAULT_CONFIG)
+    try:
+        user_cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        if isinstance(user_cfg, dict):
+            return deep_merge(DEFAULT_CONFIG, user_cfg)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"warning: failed to load config {CONFIG_PATH}: {exc}", file=sys.stderr)
+    return copy.deepcopy(DEFAULT_CONFIG)
+
+
+def load_state() -> dict[str, Any]:
+    if not STATE_PATH.exists():
+        return {}
+    try:
+        data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"warning: failed to load state {STATE_PATH}: {exc}", file=sys.stderr)
+    return {}
+
+
+def save_state(state: dict[str, Any]) -> None:
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=STATE_PATH.parent, prefix=".state.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, ensure_ascii=False, indent=2, sort_keys=True)
+            fh.write("\n")
+        os.replace(tmp_name, STATE_PATH)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def run_cmd(cmd: list[str], timeout: int = 10) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        env=C_ENV,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def send_notification(title: str, body: str, urgency: str = "normal", dry_run: bool = False) -> bool:
+    if dry_run:
+        print(f"[DRY-RUN notify:{urgency}] {title} — {body}")
+        return True
+    env = dict(os.environ)
+    uid = os.getuid()
+    runtime_dir = env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
+    env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={runtime_dir}/bus")
+    cmd = [
+        "notify-send",
+        "--app-name=Omarchy Health",
+        f"--urgency={urgency}",
+        "--expire-time=12000" if urgency == "critical" else "--expire-time=8000",
+        "--icon=dialog-error" if urgency == "critical" else "--icon=dialog-warning",
+        title,
+        body,
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=5, check=False)
+        if proc.returncode != 0:
+            print(f"warning: notify-send failed ({proc.returncode}): {proc.stderr.strip()}", file=sys.stderr)
+            return False
+        return True
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"warning: notify-send error: {exc}", file=sys.stderr)
+        return False
+
+
+def signal_name(sig: Any) -> str:
+    try:
+        return signal.Signals(int(sig)).name
+    except (TypeError, ValueError):
+        return f"SIG{sig}"
+
+
+def format_ts_us(ts_us: int) -> str:
+    return dt.datetime.fromtimestamp(ts_us / 1_000_000).strftime("%m/%d %H:%M:%S")
+
+
+def top_rss_processes(limit: int = 3) -> list[tuple[str, float]]:
+    items: list[tuple[str, float]] = []
+    proc_dir = Path("/proc")
+    for entry in proc_dir.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            status = (entry / "status").read_text(encoding="utf-8", errors="ignore")
+            name = ""
+            rss_kb = 0
+            for line in status.splitlines():
+                if line.startswith("Name:"):
+                    name = line.split(":", 1)[1].strip()
+                elif line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        rss_kb = int(parts[1])
+                    break
+            if name and rss_kb > 0:
+                items.append((name, rss_kb / (1024 * 1024)))
+        except OSError:
+            continue
+    items.sort(key=lambda x: x[1], reverse=True)
+    return items[:limit]
+
+
+def read_psi() -> dict[str, dict[str, float]]:
+    result: dict[str, dict[str, float]] = {}
+    for resource in ("cpu", "memory", "io"):
+        path = Path(f"/proc/pressure/{resource}")
+        if not path.exists():
+            continue
+        try:
+            data: dict[str, float] = {}
+            for line in path.read_text(encoding="utf-8").splitlines():
+                parts = line.split()
+                if not parts:
+                    continue
+                kind = parts[0]  # some | full
+                for token in parts[1:]:
+                    if token.startswith("avg60="):
+                        data[f"{kind}_avg60"] = float(token.split("=", 1)[1])
+                    elif token.startswith("avg10="):
+                        data[f"{kind}_avg10"] = float(token.split("=", 1)[1])
+            result[resource] = data
+        except (OSError, ValueError):
+            continue
+    return result
+
+
+def read_meminfo() -> dict[str, Any]:
+    raw: dict[str, int] = {}
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                raw[parts[0].rstrip(":")] = int(parts[1])
+    except OSError:
+        return {}
+    total_kb = raw.get("MemTotal", 0)
+    avail_kb = raw.get("MemAvailable", 0)
+    swap_total_kb = raw.get("SwapTotal", 0)
+    swap_free_kb = raw.get("SwapFree", 0)
+    swap_used_kb = max(0, swap_total_kb - swap_free_kb)
+    return {
+        "mem_total_gib": round(total_kb / (1024 * 1024), 2),
+        "mem_avail_gib": round(avail_kb / (1024 * 1024), 2),
+        "mem_avail_pct": round((avail_kb / total_kb) * 100, 1) if total_kb else 100.0,
+        "swap_total_gib": round(swap_total_kb / (1024 * 1024), 2),
+        "swap_used_gib": round(swap_used_kb / (1024 * 1024), 2),
+        "swap_used_pct": round((swap_used_kb / swap_total_kb) * 100, 1) if swap_total_kb else 0.0,
+    }
+
+
+def read_sensors() -> dict[str, Any]:
+    info: dict[str, Any] = {"cpu_max_c": None, "nvme_max_c": None, "fan1_rpm": None}
+    try:
+        proc = run_cmd(["sensors", "-j"], timeout=5)
+        if not proc.stdout.strip():
+            return info
+        data = json.loads(proc.stdout)
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return info
+
+    cpu_temps: list[float] = []
+    nvme_temps: list[float] = []
+    for chip_name, chip_data in data.items():
+        if not isinstance(chip_data, dict):
+            continue
+        low = chip_name.lower()
+        if "coretemp" in low or "k10temp" in low or "zenpower" in low:
+            for sub in chip_data.values():
+                if isinstance(sub, dict):
+                    for k, v in sub.items():
+                        if k.endswith("_input") and k.startswith("temp") and isinstance(v, (int, float)):
+                            cpu_temps.append(float(v))
+        elif "nvme" in low:
+            for label, sub in chip_data.items():
+                if label.lower().startswith("composite") and isinstance(sub, dict):
+                    for k, v in sub.items():
+                        if k.endswith("_input") and k.startswith("temp") and isinstance(v, (int, float)):
+                            nvme_temps.append(float(v))
+        elif "thinkpad" in low:
+            fan = chip_data.get("fan1")
+            if isinstance(fan, dict) and isinstance(fan.get("fan1_input"), (int, float)):
+                info["fan1_rpm"] = int(fan["fan1_input"])
+            if not cpu_temps:
+                cpu = chip_data.get("CPU")
+                if isinstance(cpu, dict) and isinstance(cpu.get("temp1_input"), (int, float)):
+                    cpu_temps.append(float(cpu["temp1_input"]))
+
+    if cpu_temps:
+        info["cpu_max_c"] = round(max(cpu_temps), 1)
+    if nvme_temps:
+        info["nvme_max_c"] = round(max(nvme_temps), 1)
+    return info
+
+
+def read_disks(paths: list[str]) -> list[dict[str, Any]]:
+    seen_sources: set[str] = set()
+    disks: list[dict[str, Any]] = []
+    for path in paths:
+        if not os.path.exists(path):
+            continue
+        try:
+            proc = run_cmd(["df", "-P", "-B1", path], timeout=5)
+            lines = proc.stdout.strip().splitlines()
+            if proc.returncode != 0 or len(lines) < 2:
+                continue
+            parts = lines[1].split()
+            if len(parts) < 6:
+                continue
+            source, total_s, used_s, avail_s, pct_s, mount = parts[:6]
+            if source in seen_sources:
+                continue
+            seen_sources.add(source)
+            used_pct = float(pct_s.rstrip("%"))
+            disks.append(
+                {
+                    "source": source,
+                    "mount": mount,
+                    "total_gib": round(int(total_s) / (1024**3), 1),
+                    "used_gib": round(int(used_s) / (1024**3), 1),
+                    "avail_gib": round(int(avail_s) / (1024**3), 1),
+                    "used_pct": used_pct,
+                }
+            )
+        except (OSError, subprocess.SubprocessError, ValueError):
+            continue
+    return disks
+
+
+def read_btrfs(path: str = "/") -> dict[str, Any]:
+    info: dict[str, Any] = {}
+    try:
+        proc = run_cmd(["btrfs", "filesystem", "usage", "-b", path], timeout=8)
+        if proc.returncode != 0:
+            return info
+        text = proc.stdout
+        patterns = {
+            "device_size": r"Device size:\s+(\d+)",
+            "allocated": r"Device allocated:\s+(\d+)",
+            "used": r"Used:\s+(\d+)",
+            "free_est": r"Free \(estimated\):\s+(\d+)",
+        }
+        for key, pat in patterns.items():
+            m = re.search(pat, text)
+            if m:
+                info[key] = int(m.group(1))
+        if info.get("device_size") and "allocated" in info:
+            info["alloc_pct"] = round(info["allocated"] / info["device_size"] * 100, 1)
+        if "free_est" in info:
+            info["free_est_gib"] = round(info["free_est"] / (1024**3), 1)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return info
+    return info
+
+
+def get_failed_units(user: bool) -> list[str]:
+    cmd = ["systemctl"]
+    if user:
+        cmd.append("--user")
+    cmd.extend(["list-units", "--state=failed", "--no-legend", "--plain"])
+    try:
+        proc = run_cmd(cmd, timeout=8)
+        if proc.returncode != 0:
+            return []
+        units: list[str] = []
+        for line in proc.stdout.splitlines():
+            parts = line.split()
+            if parts:
+                units.append(parts[0])
+        return sorted(set(units))
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def get_latest_coredump_ts() -> int:
+    try:
+        proc = run_cmd(["coredumpctl", "list", "--json=short", "--no-pager"], timeout=8)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return 0
+        entries = json.loads(proc.stdout)
+        if not isinstance(entries, list) or not entries:
+            return 0
+        return max(int(e.get("time", 0)) for e in entries if isinstance(e, dict))
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
+        return 0
+
+
+def get_new_coredumps(since_us: int) -> list[dict[str, Any]]:
+    try:
+        since_sec = max(0, since_us // 1_000_000)
+        since_arg = f"@{since_sec}"
+        proc = run_cmd(["coredumpctl", "list", "--since", since_arg, "--json=short", "--no-pager"], timeout=8)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return []
+        entries = json.loads(proc.stdout)
+        if not isinstance(entries, list):
+            return []
+        return [e for e in entries if isinstance(e, dict) and int(e.get("time", 0)) > since_us]
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
+        return []
+
+
+def get_latest_journal_cursor() -> str:
+    try:
+        proc = run_cmd(["journalctl", "-n", "1", "-o", "json", "--no-pager"], timeout=8)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return ""
+        obj = json.loads(proc.stdout.strip().splitlines()[-1])
+        return str(obj.get("__CURSOR", ""))
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return ""
+
+
+def get_new_journal_errors(cursor: str) -> tuple[list[dict[str, Any]], str, bool]:
+    """Returns (entries, new_cursor, reset_needed)."""
+    cmd = ["journalctl", "-p", "err", "-o", "json", "--no-pager", "-n", "200"]
+    if cursor:
+        cmd.extend(["--after-cursor", cursor])
+    else:
+        cmd.extend(["--since", "-2min"])
+    try:
+        proc = run_cmd(cmd, timeout=10)
+        if proc.returncode != 0:
+            return [], cursor, bool(cursor)
+        entries: list[dict[str, Any]] = []
+        new_cursor = cursor
+        for line in proc.stdout.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                c = obj.get("__CURSOR")
+                if isinstance(c, str) and c:
+                    new_cursor = c
+                entries.append(obj)
+        return entries, new_cursor, False
+    except (OSError, subprocess.SubprocessError):
+        return [], cursor, False
+
+
+def should_send(state: dict[str, Any], key: str, cooldown: int, now: float) -> bool:
+    cooldowns = state.setdefault("cooldowns", {})
+    last = float(cooldowns.get(key, 0.0))
+    if now - last >= cooldown:
+        cooldowns[key] = now
+        return True
+    return False
+
+
+def clear_cooldown(state: dict[str, Any], key: str) -> None:
+    cooldowns = state.get("cooldowns")
+    if isinstance(cooldowns, dict) and key in cooldowns:
+        cooldowns.pop(key, None)
+
+
+def bump_sustain(state: dict[str, Any], key: str, active: bool) -> int:
+    counts = state.setdefault("sustain_counts", {})
+    if active:
+        counts[key] = int(counts.get(key, 0)) + 1
+    else:
+        counts[key] = 0
+    return counts[key]
+
+
+def prune_cooldowns(state: dict[str, Any], now: float, max_age: int = 86400) -> None:
+    cooldowns = state.get("cooldowns")
+    if not isinstance(cooldowns, dict):
+        return
+    stale = [k for k, ts in cooldowns.items() if now - float(ts) > max_age]
+    for k in stale:
+        cooldowns.pop(k, None)
+
+
+def collect_snapshot(cfg: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "timestamp": dt.datetime.now().isoformat(timespec="seconds"),
+        "psi": read_psi(),
+        "memory": read_meminfo(),
+        "sensors": read_sensors(),
+        "disks": read_disks(cfg.get("disk_paths", ["/", "/home"])),
+        "btrfs": read_btrfs("/"),
+        "failed_system": get_failed_units(user=False),
+        "failed_user": get_failed_units(user=True),
+    }
+
+
+def ack_alerts(state: dict[str, Any]) -> None:
+    now = time.time()
+    state["ack_before_ts"] = now
+    state["recent_alerts"] = []
+    active = list(state.get("active_alerts", []))
+    state["health_level"] = compute_health_level(active, [], now, now)
+    save_state(state)
+
+
+def compute_health_level(
+    active_alerts: list[dict[str, str]],
+    recent_alerts: list[dict[str, Any]],
+    now: float,
+    ack_before_ts: float,
+) -> str:
+    level = "ok"
+    for item in active_alerts:
+        if item.get("urgency") == "critical":
+            return "crit"
+        level = "warn"
+    for item in recent_alerts:
+        ts = float(item.get("ts", 0.0))
+        if ts <= ack_before_ts:
+            continue
+        age = now - ts
+        key = str(item.get("key", ""))
+        if key.startswith(("coredump:", "journal_crit:")):
+            if age <= 600 and item.get("urgency") == "critical":
+                return "crit"
+            if age <= 1800:
+                level = "warn"
+        elif key.startswith("journal_err:") and age <= 900:
+            level = "warn"
+    return level
+
+
+def evaluate_and_alert(
+    cfg: dict[str, Any],
+    state: dict[str, Any],
+    *,
+    dry_run: bool = False,
+    init_only: bool = False,
+) -> dict[str, Any]:
+    now = time.time()
+    cd = cfg["cooldown_seconds"]
+    th = cfg["thresholds"]
+    sc = cfg["sustain_checks"]
+    pending_alerts: list[tuple[str, str, str, str, int]] = []  # (key, title, body, urgency, cooldown)
+
+    # First-time baseline initialization avoids flooding notifications for historical events.
+    if init_only or not state.get("initialized"):
+        state["initialized"] = True
+        state["last_coredump_us"] = get_latest_coredump_ts()
+        state["last_journal_cursor"] = get_latest_journal_cursor()
+        state["last_failed_units"] = []
+        state["cooldowns"] = {}
+        state["sustain_counts"] = {}
+        state["active_alerts"] = []
+        state["recent_alerts"] = []
+        state["ack_before_ts"] = now
+        state["health_level"] = "ok"
+        state["last_run_at"] = dt.datetime.now().isoformat(timespec="seconds")
+        snap = collect_snapshot(cfg)
+        state["last_summary"] = snap
+        if init_only:
+            if not dry_run:
+                save_state(state)
+            return {"initialized": True, "snapshot": snap, "alerts": []}
+
+    snap = collect_snapshot(cfg)
+
+    # 1. Coredumps
+    last_cd_us = int(state.get("last_coredump_us", 0))
+    new_cds = get_new_coredumps(last_cd_us)
+    if new_cds:
+        max_ts = max(int(e.get("time", 0)) for e in new_cds)
+        state["last_coredump_us"] = max(last_cd_us, max_ts)
+        grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for entry in new_cds:
+            exe = Path(str(entry.get("exe", "unknown"))).name
+            sig = signal_name(entry.get("sig"))
+            grouped.setdefault((exe, sig), []).append(entry)
+        for (exe, sig), entries in grouped.items():
+            latest = entries[-1]
+            pid = latest.get("pid", "?")
+            ts_str = format_ts_us(int(latest.get("time", 0)))
+            count_note = f"（本輪共 {len(entries)} 次）" if len(entries) > 1 else ""
+            pending_alerts.append(
+                (
+                    f"coredump:{exe}:{sig}",
+                    f"程式崩潰：{exe} ({sig})",
+                    f"PID {pid} 於 {ts_str} 產生 core dump{count_note}\n執行 coredumpctl info {pid} 查看",
+                    "critical",
+                    int(cd["coredump"]),
+                )
+            )
+
+    # 2. Failed systemd units (system + user)
+    current_failed: list[str] = [f"system:{u}" for u in snap["failed_system"]] + [
+        f"user:{u}" for u in snap["failed_user"]
+    ]
+    prev_failed = set(state.get("last_failed_units", []))
+    current_set = set(current_failed)
+    for unit_tag in current_failed:
+        scope, unit_name = unit_tag.split(":", 1)
+        is_new = unit_tag not in prev_failed
+        key = f"failed:{unit_tag}"
+        if is_new or should_send(state, key, int(cd["failed_unit"]), now):
+            if is_new:
+                state.setdefault("cooldowns", {})[key] = now
+            label = "使用者服務" if scope == "user" else "系統服務"
+            cmd_hint = f"systemctl {'--user ' if scope == 'user' else ''}status {unit_name}"
+            pending_alerts.append(
+                (
+                    f"__direct__:{key}",
+                    f"{label}失敗：{unit_name}",
+                    f"偵測到異常狀態 failed\n可執行：{cmd_hint}",
+                    "normal",
+                    0,
+                )
+            )
+    for recovered in prev_failed - current_set:
+        clear_cooldown(state, f"failed:{recovered}")
+    state["last_failed_units"] = current_failed
+
+    # 3. Journal errors (-p err)
+    cursor = str(state.get("last_journal_cursor", ""))
+    j_entries, new_cursor, reset_needed = get_new_journal_errors(cursor)
+    if reset_needed:
+        state["last_journal_cursor"] = get_latest_journal_cursor()
+    elif new_cursor and new_cursor != cursor:
+        state["last_journal_cursor"] = new_cursor
+
+    ignore_res = [re.compile(p, re.IGNORECASE) for p in cfg.get("journal_ignore_patterns", [])]
+    crit_kws = [k.lower() for k in cfg.get("journal_critical_keywords", [])]
+    j_groups: dict[str, list[tuple[bool, str]]] = {}
+    for obj in j_entries:
+        msg = obj.get("MESSAGE", "")
+        if isinstance(msg, list):
+            msg = bytes(msg).decode("utf-8", errors="replace")
+        msg_s = str(msg).strip()
+        if not msg_s:
+            continue
+        if any(rx.search(msg_s) for rx in ignore_res):
+            continue
+        unit = str(obj.get("_SYSTEMD_USER_UNIT") or obj.get("_SYSTEMD_UNIT") or obj.get("SYSLOG_IDENTIFIER") or "journal")
+        is_crit = any(kw in msg_s.lower() for kw in crit_kws)
+        j_groups.setdefault(unit, []).append((is_crit, msg_s))
+
+    for unit, items in j_groups.items():
+        has_crit = any(c for c, _ in items)
+        sample = next((m for c, m in items if c), items[0][1])
+        sample = sample.replace("\n", " ")[:140]
+        count = len(items)
+        urgency = "critical" if has_crit else "normal"
+        cooldown = int(cd["journal_critical"] if has_crit else cd["journal_err"])
+        prefix = "journal_crit" if has_crit else "journal_err"
+        pending_alerts.append(
+            (
+                f"{prefix}:{unit}",
+                f"日誌{'嚴重' if has_crit else ''}錯誤：{unit}",
+                f"新增 {count} 筆 error：{sample}",
+                urgency,
+                cooldown,
+            )
+        )
+
+    # 4. PSI pressure stalls
+    psi = snap["psi"]
+    psi_issues: list[str] = []
+    cpu_some = psi.get("cpu", {}).get("some_avg60", 0.0)
+    mem_some = psi.get("memory", {}).get("some_avg60", 0.0)
+    mem_full = psi.get("memory", {}).get("full_avg60", 0.0)
+    io_some = psi.get("io", {}).get("some_avg60", 0.0)
+    io_full = psi.get("io", {}).get("full_avg60", 0.0)
+    if cpu_some >= th["psi_cpu_some_avg60"]:
+        psi_issues.append(f"CPU some={cpu_some:.1f}%")
+    if mem_some >= th["psi_mem_some_avg60"] or mem_full >= th["psi_mem_full_avg60"]:
+        psi_issues.append(f"RAM some={mem_some:.1f}% full={mem_full:.1f}%")
+    if io_some >= th["psi_io_some_avg60"] or io_full >= th["psi_io_full_avg60"]:
+        psi_issues.append(f"IO some={io_some:.1f}% full={io_full:.1f}%")
+    if bump_sustain(state, "psi", bool(psi_issues)) >= int(sc["psi"]):
+        pending_alerts.append(
+            (
+                "psi:high",
+                "系統壓力過高（可能卡頓）",
+                "PSI avg60：" + " | ".join(psi_issues),
+                "normal",
+                int(cd["psi"]),
+            )
+        )
+    elif not psi_issues:
+        clear_cooldown(state, "psi:high")
+
+    # 5. Memory & Swap/zram
+    mem = snap["memory"]
+    if mem:
+        avail_pct = mem["mem_avail_pct"]
+        if avail_pct < th["mem_avail_crit_pct"]:
+            tops = ", ".join(f"{n}({g:.1f}G)" for n, g in top_rss_processes(3))
+            pending_alerts.append(
+                (
+                    "mem:crit",
+                    f"記憶體嚴重不足：剩 {avail_pct:.1f}%",
+                    f"可用 {mem['mem_avail_gib']} / {mem['mem_total_gib']} GiB\nTop：{tops}",
+                    "critical",
+                    int(cd["memory"]),
+                )
+            )
+        elif avail_pct < th["mem_avail_warn_pct"]:
+            tops = ", ".join(f"{n}({g:.1f}G)" for n, g in top_rss_processes(3))
+            pending_alerts.append(
+                (
+                    "mem:warn",
+                    f"記憶體偏低：剩 {avail_pct:.1f}%",
+                    f"可用 {mem['mem_avail_gib']} / {mem['mem_total_gib']} GiB\nTop：{tops}",
+                    "normal",
+                    int(cd["memory"]),
+                )
+            )
+        else:
+            clear_cooldown(state, "mem:warn")
+            clear_cooldown(state, "mem:crit")
+
+        if mem["swap_total_gib"] > 0 and mem["swap_used_pct"] >= th["swap_used_warn_pct"]:
+            pending_alerts.append(
+                (
+                    "swap:warn",
+                    f"Swap/zram 使用偏高：{mem['swap_used_pct']:.1f}%",
+                    f"已用 {mem['swap_used_gib']} / {mem['swap_total_gib']} GiB",
+                    "normal",
+                    int(cd["swap"]),
+                )
+            )
+        else:
+            clear_cooldown(state, "swap:warn")
+
+    # 6. Temperature & Fan
+    sens = snap["sensors"]
+    cpu_c = sens.get("cpu_max_c")
+    nvme_c = sens.get("nvme_max_c")
+    fan_rpm = sens.get("fan1_rpm")
+    if cpu_c is not None:
+        if cpu_c >= th["cpu_temp_crit_c"]:
+            bump_sustain(state, "cpu_temp_warn", True)
+            pending_alerts.append(
+                (
+                    "temp:cpu:crit",
+                    f"CPU 過熱警報：{cpu_c:.0f}°C",
+                    f"已超過嚴重門檻 {th['cpu_temp_crit_c']:.0f}°C（風扇 {fan_rpm if fan_rpm is not None else 'N/A'} RPM）",
+                    "critical",
+                    int(cd["temp"]),
+                )
+            )
+        elif bump_sustain(state, "cpu_temp_warn", cpu_c >= th["cpu_temp_warn_c"]) >= int(sc["temp_warn"]):
+            pending_alerts.append(
+                (
+                    "temp:cpu:warn",
+                    f"CPU 溫度偏高：{cpu_c:.0f}°C",
+                    f"持續高於 {th['cpu_temp_warn_c']:.0f}°C（風扇 {fan_rpm if fan_rpm is not None else 'N/A'} RPM）",
+                    "normal",
+                    int(cd["temp"]),
+                )
+            )
+        elif cpu_c < th["cpu_temp_warn_c"] - 5:
+            clear_cooldown(state, "temp:cpu:warn")
+            clear_cooldown(state, "temp:cpu:crit")
+
+        fan_zero_hot = fan_rpm == 0 and cpu_c >= th["fan_zero_temp_c"]
+        if bump_sustain(state, "fan_zero", fan_zero_hot) >= int(sc["fan_zero"]):
+            pending_alerts.append(
+                (
+                    "fan:zero",
+                    f"高溫但風扇顯示 0 RPM（CPU {cpu_c:.0f}°C）",
+                    "請確認散熱出風口與 thinkpad_acpi 風扇狀態",
+                    "critical",
+                    int(cd["fan"]),
+                )
+            )
+        elif not fan_zero_hot:
+            clear_cooldown(state, "fan:zero")
+
+    if nvme_c is not None:
+        if nvme_c >= th["nvme_temp_crit_c"]:
+            pending_alerts.append(
+                (
+                    "temp:nvme:crit",
+                    f"NVMe 過熱警報：{nvme_c:.0f}°C",
+                    f"已超過嚴重門檻 {th['nvme_temp_crit_c']:.0f}°C",
+                    "critical",
+                    int(cd["temp"]),
+                )
+            )
+        elif nvme_c >= th["nvme_temp_warn_c"]:
+            pending_alerts.append(
+                (
+                    "temp:nvme:warn",
+                    f"NVMe 溫度偏高：{nvme_c:.0f}°C",
+                    f"已超過預警門檻 {th['nvme_temp_warn_c']:.0f}°C",
+                    "normal",
+                    int(cd["temp"]),
+                )
+            )
+
+    # 7. Disk & Btrfs
+    for disk in snap["disks"]:
+        pct = disk["used_pct"]
+        mount = disk["mount"]
+        if pct >= th["disk_used_crit_pct"]:
+            pending_alerts.append(
+                (
+                    f"disk:crit:{mount}",
+                    f"磁碟空間嚴重不足：{mount} ({pct:.0f}%)",
+                    f"僅剩 {disk['avail_gib']} GiB / {disk['total_gib']} GiB",
+                    "critical",
+                    int(cd["disk"]),
+                )
+            )
+        elif pct >= th["disk_used_warn_pct"]:
+            pending_alerts.append(
+                (
+                    f"disk:warn:{mount}",
+                    f"磁碟空間偏高：{mount} ({pct:.0f}%)",
+                    f"剩餘 {disk['avail_gib']} GiB / {disk['total_gib']} GiB",
+                    "normal",
+                    int(cd["disk"]),
+                )
+            )
+        else:
+            clear_cooldown(state, f"disk:warn:{mount}")
+            clear_cooldown(state, f"disk:crit:{mount}")
+
+    btrfs = snap["btrfs"]
+    if (
+        btrfs
+        and btrfs.get("alloc_pct", 0.0) >= th["btrfs_alloc_warn_pct"]
+        and btrfs.get("free_est_gib", 999.0) <= th["btrfs_free_est_warn_gib"]
+    ):
+        pending_alerts.append(
+            (
+                "btrfs:alloc",
+                f"Btrfs 空間配置偏滿：{btrfs['alloc_pct']:.1f}%",
+                f"預估可用僅 {btrfs['free_est_gib']} GiB，建議檢查快照或空間清理",
+                "normal",
+                int(cd["btrfs"]),
+            )
+        )
+    elif btrfs and btrfs.get("alloc_pct", 0.0) < th["btrfs_alloc_warn_pct"] - 5:
+        clear_cooldown(state, "btrfs:alloc")
+
+    # Emit notifications with cooldown deduplication
+    active_alerts: list[dict[str, str]] = []
+    sent_alerts: list[dict[str, str]] = []
+    notify_enabled = bool(cfg.get("enable_notifications", True))
+    event_prefixes = ("coredump:", "journal_err:", "journal_crit:")
+    for key, title, body, urgency, cooldown in pending_alerts:
+        if key.startswith("__direct__:"):
+            fire = True
+            clean_key = key.split(":", 1)[1]
+        else:
+            clean_key = key
+            fire = should_send(state, clean_key, cooldown, now)
+        if not clean_key.startswith(event_prefixes):
+            active_alerts.append({"key": clean_key, "urgency": urgency, "title": title, "body": body})
+        if not fire:
+            continue
+        if notify_enabled:
+            send_notification(title, body, urgency=urgency, dry_run=dry_run)
+        sent_alerts.append({"key": clean_key, "urgency": urgency, "title": title, "body": body})
+
+    # Include currently failed units even when their notification is on cooldown
+    for unit_tag in current_failed:
+        fkey = f"failed:{unit_tag}"
+        if not any(a["key"] == fkey for a in active_alerts):
+            scope, unit_name = unit_tag.split(":", 1)
+            label = "使用者服務" if scope == "user" else "系統服務"
+            active_alerts.append(
+                {
+                    "key": fkey,
+                    "urgency": "normal",
+                    "title": f"{label}失敗：{unit_name}",
+                    "body": f"目前狀態 failed",
+                }
+            )
+
+    recent_alerts = list(state.get("recent_alerts", []))
+    ts_label = dt.datetime.now().strftime("%m/%d %H:%M:%S")
+    for alert in sent_alerts:
+        recent_alerts.append(
+            {
+                "ts": now,
+                "time": ts_label,
+                "key": alert["key"],
+                "urgency": alert["urgency"],
+                "title": alert["title"],
+                "body": alert["body"],
+            }
+        )
+    recent_alerts = recent_alerts[-8:]
+    ack_before_ts = float(state.get("ack_before_ts", 0.0))
+    health_level = compute_health_level(active_alerts, recent_alerts, now, ack_before_ts)
+
+    prune_cooldowns(state, now)
+    state["active_alerts"] = active_alerts[:10]
+    state["recent_alerts"] = recent_alerts
+    state["health_level"] = health_level
+    state["last_run_at"] = snap["timestamp"]
+    state["last_summary"] = snap
+    if not dry_run:
+        save_state(state)
+
+    return {"initialized": False, "health_level": health_level, "snapshot": snap, "alerts": sent_alerts}
+
+
+def print_status(cfg: dict[str, Any], state: dict[str, Any]) -> None:
+    snap = collect_snapshot(cfg)
+    psi = snap["psi"]
+    mem = snap["memory"]
+    sens = snap["sensors"]
+    btrfs = snap["btrfs"]
+    print(f"時間：{snap['timestamp']}")
+    print(
+        f"PSI avg60：CPU some={psi.get('cpu', {}).get('some_avg60', 0):.2f}% | "
+        f"RAM some={psi.get('memory', {}).get('some_avg60', 0):.2f}% full={psi.get('memory', {}).get('full_avg60', 0):.2f}% | "
+        f"IO some={psi.get('io', {}).get('some_avg60', 0):.2f}% full={psi.get('io', {}).get('full_avg60', 0):.2f}%"
+    )
+    if mem:
+        print(
+            f"記憶體：可用 {mem['mem_avail_gib']} / {mem['mem_total_gib']} GiB ({mem['mem_avail_pct']:.1f}%) | "
+            f"Swap/zram 已用 {mem['swap_used_gib']} / {mem['swap_total_gib']} GiB ({mem['swap_used_pct']:.1f}%)"
+        )
+    print(
+        f"感測器：CPU 最高 {sens.get('cpu_max_c')}°C | NVMe {sens.get('nvme_max_c')}°C | 風扇 {sens.get('fan1_rpm')} RPM"
+    )
+    for d in snap["disks"]:
+        print(f"磁碟 {d['mount']}：{d['used_pct']:.0f}% 已用（剩餘 {d['avail_gib']} / {d['total_gib']} GiB）")
+    if btrfs:
+        print(f"Btrfs：已配置 {btrfs.get('alloc_pct')}% | 預估可用 {btrfs.get('free_est_gib')} GiB")
+    print(f"Failed units：system={len(snap['failed_system'])} user={len(snap['failed_user'])}")
+    if state.get("last_run_at"):
+        last_cd = int(state.get("last_coredump_us", 0))
+        cd_text = format_ts_us(last_cd) if last_cd else "無"
+        print(f"上次執行：{state['last_run_at']} | Coredump 游標：{cd_text}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Omarchy local zero-token health monitor")
+    parser.add_argument("--dry-run", action="store_true", help="evaluate without sending notifications or writing state")
+    parser.add_argument("--init", action="store_true", help="initialize baseline cursors without alerting on old events")
+    parser.add_argument("--status", action="store_true", help="print current health snapshot")
+    parser.add_argument("--json", action="store_true", help="output JSON for --dry-run/--status")
+    parser.add_argument("--test-notify", action="store_true", help="send a test desktop notification")
+    parser.add_argument("--ack", action="store_true", help="acknowledge recent alerts for the bar indicator")
+    args = parser.parse_args()
+
+    cfg = load_config()
+    state = load_state()
+
+    if args.ack:
+        ack_alerts(state)
+        return 0
+
+    if args.test_notify:
+        ok = send_notification(
+            "Omarchy 健康監控測試",
+            "本地 0-token 異常示警已就緒（每 60 秒背景檢查）",
+            urgency="normal",
+        )
+        return 0 if ok else 1
+
+    if args.status:
+        if args.json:
+            print(json.dumps(collect_snapshot(cfg), ensure_ascii=False, indent=2))
+        else:
+            print_status(cfg, state)
+        return 0
+
+    result = evaluate_and_alert(cfg, state, dry_run=args.dry_run, init_only=args.init)
+    if args.json or args.dry_run:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

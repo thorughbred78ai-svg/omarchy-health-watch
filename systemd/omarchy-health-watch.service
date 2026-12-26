@@ -1,0 +1,9 @@
+[Unit]
+Description=Omarchy zero-token local health watch
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/omarchy-health-watch
+Nice=15
+IOSchedulingClass=idle
+MemoryMax=64M

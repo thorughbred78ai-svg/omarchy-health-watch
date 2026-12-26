@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "thoroughbred78.health-watch",
+  "name": "Health Watch",
+  "version": "1.0.0",
+  "author": "thoroughbred78",
+  "description": "Zero-token local system health indicator synced with omarchy-health-watch",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Health Watch",
+    "description": "Shows local health status dot and anomaly alerts",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

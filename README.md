@@ -1,0 +1,78 @@
+# omarchy-health-watch
+
+English | [繁體中文](README.zh-TW.md)
+
+Zero-token, lightweight local health monitor and Omarchy bar status widget. It runs entirely with native Linux / systemd / Omarchy tools—no API keys, no cloud services, and no AI quota usage—to keep your desktop responsive and alert you immediately when anomalies occur.
+
+## Features
+
+### 1. Local Health Monitor (`bin/omarchy-health-watch`)
+Runs via a `systemd --user` timer every 60 seconds (`Nice=15`, `IOSchedulingClass=idle`, `MemoryMax=64M`, ~86ms CPU / ~14 MiB peak RAM per run):
+
+- **Coredump watcher**: Tracks `coredumpctl` timestamps and emits critical desktop notifications on new crashes (`SIGABRT`, `SIGSEGV`, etc.).
+- **Failed systemd units**: Monitors both system and `--user` units, notifies on new failures, and clears cooldowns upon recovery.
+- **Journal error watcher**: Incrementally scans `journalctl -p err` via `--after-cursor` and escalates high-signal keywords (`oom-kill`, `i/o error`, `btrfs`, `nvme`, `refusing`, `segfault`, etc.) to `critical`.
+- **PSI pressure stalls**: Reads `/proc/pressure/{cpu,memory,io}` `avg60` and requires consecutive hits before alerting to avoid transient spikes.
+- **Memory & Swap / zram**: Alerts when available RAM drops below threshold (listing top 3 RSS processes) or swap/zram usage climbs high.
+- **Temperature & Fan sanity**: Uses `sensors -j` to watch CPU/NVMe temperatures and alerts if CPU stays hot while ThinkPad `fan1` reports `0 RPM`.
+- **Disk & Btrfs health**: Monitors filesystem usage (deduplicated by mount source so `/` and `/home` on the same volume don't double-alert) and Btrfs allocation/free space pressure.
+- **Deduplication & cooldowns**: Per-alert cooldown windows and sustain counters prevent notification spam.
+
+### 2. Omarchy Bar Status Widget (`plugin/`)
+Zero-timer QML bar widget that watches `~/.local/state/omarchy-health-watch/state.json` via `Quickshell.Io` `FileView`:
+
+- **Status dot**: Green (`ok`), Amber (`warn`), Red (`crit`), with an alert count badge only when issues or unacknowledged recent alerts exist.
+- **Left click**: Opens a `PopupCard` showing the latest metrics snapshot, active issues, recent alerts, **Check Now**, and **Clear Alerts** (`--ack`) buttons.
+- **Right click**: Runs an immediate check and reloads the state file.
+- **Safe & localized**: Renders all dynamic text with `Text.PlainText`, includes `en` and `zh-TW` translations (`plugin/i18n/`), and requires no network access.
+
+## Requirements
+
+- Arch Linux / Omarchy (for the bar widget; the CLI monitor works on most systemd Linux distros)
+- Python 3 (standard library only — no `pip` dependencies)
+- `notify-send` (`libnotify`), `systemd`, `journalctl`, `coredumpctl`
+- Optional: `lm_sensors` (`sensors`), `btrfs-progs` (`btrfs`)
+
+## Installation
+
+```bash
+git clone https://github.com/thorughbred78ai-svg/omarchy-health-watch.git
+cd omarchy-health-watch
+chmod +x install.sh uninstall.sh
+./install.sh
+```
+
+Options:
+
+- `SKIP_PLUGIN=1 ./install.sh` — install only the CLI monitor and systemd timer.
+- `PLUGIN_ID=yourname.health-watch ./install.sh` — install the bar widget under a custom plugin ID.
+
+## Usage
+
+```bash
+omarchy-health-watch --status        # Show current health snapshot
+omarchy-health-watch --dry-run       # Evaluate checks without sending notifications or saving state
+omarchy-health-watch --test-notify   # Send a test desktop notification
+omarchy-health-watch --ack           # Acknowledge recent alerts for the bar indicator
+omarchy-health-watch --init          # Reset baseline cursors without alerting on past events
+```
+
+## Configuration
+
+Edit `~/.config/omarchy-health-watch/config.json` (copied from [config/config.example.json](config/config.example.json)) to adjust thresholds, cooldown seconds, sustain counts, monitored mount paths, and journal keyword/ignore rules. Changes take effect on the next 60-second run.
+
+## Uninstall
+
+```bash
+./uninstall.sh
+```
+
+## Privacy & Security
+
+- Contains **no API keys, tokens, credentials, or telemetry**.
+- Runtime state (`~/.local/state/omarchy-health-watch/state.json`) stays strictly local and is excluded via `.gitignore`.
+- No network requests are made by either the Python monitor or the QML bar widget.
+
+## License
+
+[MIT](LICENSE)

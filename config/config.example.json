@@ -1,0 +1,58 @@
+{
+  "cooldown_seconds": {
+    "coredump": 300,
+    "failed_unit": 1800,
+    "journal_err": 600,
+    "journal_critical": 180,
+    "psi": 900,
+    "memory": 600,
+    "swap": 900,
+    "temp": 600,
+    "fan": 900,
+    "disk": 3600,
+    "btrfs": 3600
+  },
+  "thresholds": {
+    "psi_cpu_some_avg60": 40.0,
+    "psi_mem_some_avg60": 10.0,
+    "psi_mem_full_avg60": 5.0,
+    "psi_io_some_avg60": 25.0,
+    "psi_io_full_avg60": 15.0,
+    "mem_avail_warn_pct": 15.0,
+    "mem_avail_crit_pct": 8.0,
+    "swap_used_warn_pct": 80.0,
+    "cpu_temp_warn_c": 85.0,
+    "cpu_temp_crit_c": 92.0,
+    "nvme_temp_warn_c": 65.0,
+    "nvme_temp_crit_c": 75.0,
+    "fan_zero_temp_c": 75.0,
+    "disk_used_warn_pct": 80.0,
+    "disk_used_crit_pct": 90.0,
+    "btrfs_alloc_warn_pct": 92.0,
+    "btrfs_free_est_warn_gib": 10.0
+  },
+  "sustain_checks": {
+    "psi": 2,
+    "temp_warn": 2,
+    "fan_zero": 3
+  },
+  "disk_paths": ["/", "/home"],
+  "journal_critical_keywords": [
+    "oom-kill",
+    "out of memory",
+    "i/o error",
+    "btrfs",
+    "nvme",
+    "hardware error",
+    "machine check",
+    "thermal",
+    "segfault",
+    "refusing",
+    "read-only file system"
+  ],
+  "journal_ignore_patterns": [
+    "can't get value of subfeature",
+    "pulseaudio.*stale"
+  ],
+  "enable_notifications": true
+}
