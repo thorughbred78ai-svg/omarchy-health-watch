@@ -1,5 +1,7 @@
 # Omarchy Health Watch — Catch desktop slowdowns with zero tokens
 
+<a id="english"></a>
+
 > **Pain point:** Linux desktops slow down without telling you why. This zero-token local monitor watches health every 60 seconds and alerts in the status bar — no cloud, no AI quota.
 
 [English](#english) | [繁體中文](#zh-tw)
