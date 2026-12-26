@@ -169,6 +169,7 @@ def send_notification(title: str, body: str, urgency: str = "normal", dry_run: b
         f"--urgency={urgency}",
         "--expire-time=12000" if urgency == "critical" else "--expire-time=8000",
         "--icon=dialog-error" if urgency == "critical" else "--icon=dialog-warning",
+        "--",
         title,
         body,
     ]
@@ -319,7 +320,7 @@ def read_disks(paths: list[str]) -> list[dict[str, Any]]:
         if not os.path.exists(path):
             continue
         try:
-            proc = run_cmd(["df", "-P", "-B1", path], timeout=5)
+            proc = run_cmd(["df", "-P", "-B1", "--", path], timeout=5)
             lines = proc.stdout.strip().splitlines()
             if proc.returncode != 0 or len(lines) < 2:
                 continue
@@ -349,7 +350,7 @@ def read_disks(paths: list[str]) -> list[dict[str, Any]]:
 def read_btrfs(path: str = "/") -> dict[str, Any]:
     info: dict[str, Any] = {}
     try:
-        proc = run_cmd(["btrfs", "filesystem", "usage", "-b", path], timeout=8)
+        proc = run_cmd(["btrfs", "filesystem", "usage", "-b", "--", path], timeout=8)
         if proc.returncode != 0:
             return info
         text = proc.stdout
@@ -434,7 +435,7 @@ def get_new_journal_errors(cursor: str) -> tuple[list[dict[str, Any]], str, bool
     """Returns (entries, new_cursor, reset_needed)."""
     cmd = ["journalctl", "-p", "err", "-o", "json", "--no-pager", "-n", "200"]
     if cursor:
-        cmd.extend(["--after-cursor", cursor])
+        cmd.append(f"--after-cursor={cursor}")
     else:
         cmd.extend(["--since", "-2min"])
     try:

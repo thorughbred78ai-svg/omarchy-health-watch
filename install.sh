@@ -3,6 +3,10 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_ID="${PLUGIN_ID:-thoroughbred78.health-watch}"
+if [[ ! "$PLUGIN_ID" =~ ^[a-z0-9][a-z0-9._-]*$ || "$PLUGIN_ID" == *..* || "$PLUGIN_ID" == *. ]]; then
+  echo "error: invalid PLUGIN_ID '${PLUGIN_ID}' (allowed: lowercase letters, digits, '.', '_', '-'; no '..' or trailing '.')" >&2
+  exit 1
+fi
 BIN_DIR="${HOME}/.local/bin"
 CONFIG_DIR="${HOME}/.config/omarchy-health-watch"
 SYSTEMD_DIR="${HOME}/.config/systemd/user"
@@ -36,7 +40,7 @@ if [[ "${SKIP_PLUGIN:-0}" != "1" ]]; then
   install -m 0644 "${REPO_DIR}/plugin/i18n/zh-TW.json" "${PLUGIN_DIR}/i18n/zh-TW.json"
 
   if [[ "$PLUGIN_ID" != "thoroughbred78.health-watch" ]]; then
-    sed -i "s/thoroughbred78\.health-watch/${PLUGIN_ID}/g" "${PLUGIN_DIR}/manifest.json" "${PLUGIN_DIR}/BarWidget.qml"
+    sed -i -- "s|thoroughbred78\.health-watch|${PLUGIN_ID}|g" "${PLUGIN_DIR}/manifest.json" "${PLUGIN_DIR}/BarWidget.qml"
   fi
 
   if command -v omarchy >/dev/null 2>&1; then
