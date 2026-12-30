@@ -10,6 +10,8 @@
 
 **Ecosystem:** [Taiwan GIS AI](https://github.com/thorughbred78ai-svg/taiwan-gis-ai) · [Gov Data MCP](https://github.com/thorughbred78ai-svg/taiwan-gov-data-mcp) · [Showcase](https://thorughbred78ai-svg.github.io/)
 
+![omarchy-health-watch CLI status screenshot](docs/screenshot.png)
+
 ---
 
 <a id="zh-tw"></a>
@@ -92,3 +94,10 @@ Edit `~/.config/omarchy-health-watch/config.json` (copied from [config/config.ex
 ## License
 
 [MIT](LICENSE)
+
+---
+
+## Offline behaviour / 離線行為
+
+- 繁體中文：CLI 監測與狀態列 widget 只讀取本機 systemd/journal//proc 等狀態，不連雲端、不需 API 金鑰，斷網不影響監測與告警（桌面通知仍需本機通知服務）。
+- English: The CLI monitor and bar widget only read local systemd/journal//proc state: no cloud, no API keys, and losing the network does not affect monitoring or alerts (desktop notifications still need the local notification service).

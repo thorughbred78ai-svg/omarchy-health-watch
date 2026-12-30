@@ -11,3 +11,6 @@ __pycache__/
 *.key
 *.pem
 *.png
+
+# README screenshot (batch3)
+!docs/screenshot.png
