@@ -1,4 +1,4 @@
-# Omarchy Health Watch — Catch desktop slowdowns with zero tokens
+# Taiwan Omarchy Health Watch — Catch desktop slowdowns with zero tokens
 
 <a id="english"></a>
 
