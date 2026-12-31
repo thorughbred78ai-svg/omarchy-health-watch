@@ -101,3 +101,14 @@ Edit `~/.config/omarchy-health-watch/config.json` (copied from [config/config.ex
 
 - 繁體中文：CLI 監測與狀態列 widget 只讀取本機 systemd/journal//proc 等狀態，不連雲端、不需 API 金鑰，斷網不影響監測與告警（桌面通知仍需本機通知服務）。
 - English: The CLI monitor and bar widget only read local systemd/journal//proc state: no cloud, no API keys, and losing the network does not affect monitoring or alerts (desktop notifications still need the local notification service).
+
+## Batch C flagship parity / 旗艦比照改版 (2026-12-31, unreleased / 未發布)
+
+- 本套為 Omarchy 狀態列 QML widget + CLI，跟隨桌面主題，無 web UI，
+  故不注入 Primer web 主題/AI 卡（邏輯不改）。零 token 設計：完全
+  不做 AI 推論，AI 狀態明示 cannot_judge/不適用，不假造。
+- 六語：README ja/ko/fr/de 摘要存根（部分翻譯）；widget i18n 維持
+  既有 en/zh-TW，未譯如實標示。
+- 證據/PMTiles：非 GIS 服務，明示 cannot_judge（見 docs/FLAGSHIP-PARITY.md）。
+- 離線：本機監控完全離線運作，無 CDN/上游依賴。
+- MIT · HHHuang。無密鑰、無個資。
