@@ -23,6 +23,7 @@
     "swap_used_warn_pct": 80.0,
     "cpu_temp_warn_c": 85.0,
     "cpu_temp_crit_c": 92.0,
+    "cpu_temp_emergency_c": 98.0,
     "nvme_temp_warn_c": 65.0,
     "nvme_temp_crit_c": 75.0,
     "fan_zero_temp_c": 75.0,
@@ -34,6 +35,7 @@
   "sustain_checks": {
     "psi": 2,
     "temp_warn": 2,
+    "temp_crit": 2,
     "fan_zero": 3
   },
   "disk_paths": ["/", "/home"],
@@ -52,7 +54,8 @@
   ],
   "journal_ignore_patterns": [
     "can't get value of subfeature",
-    "pulseaudio.*stale"
+    "pulseaudio.*stale",
+    "pam_exec\\((sudo|polkit-1):auth\\): /usr/bin/omarchy-hw-laptop-closed failed: exit code 1"
   ],
   "enable_notifications": true
 }

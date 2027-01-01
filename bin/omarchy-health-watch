@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import copy
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -58,6 +59,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "swap_used_warn_pct": 80.0,
         "cpu_temp_warn_c": 85.0,
         "cpu_temp_crit_c": 92.0,
+        "cpu_temp_emergency_c": 98.0,
         "nvme_temp_warn_c": 65.0,
         "nvme_temp_crit_c": 75.0,
         "fan_zero_temp_c": 75.0,
@@ -69,6 +71,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "sustain_checks": {
         "psi": 2,
         "temp_warn": 2,
+        "temp_crit": 2,
         "fan_zero": 3,
     },
     "disk_paths": ["/", "/home"],
@@ -219,6 +222,82 @@ def top_rss_processes(limit: int = 3) -> list[tuple[str, float]]:
             continue
     items.sort(key=lambda x: x[1], reverse=True)
     return items[:limit]
+
+
+def top_cpu_processes(limit: int = 3) -> list[tuple[str, float]]:
+    items: list[tuple[str, float]] = []
+    try:
+        proc = run_cmd(["ps", "-eo", "comm=,pcpu=", "--sort=-pcpu"], timeout=5)
+        if proc.returncode != 0:
+            return items
+        for line in proc.stdout.splitlines():
+            parts = line.rsplit(None, 1)
+            if len(parts) != 2:
+                continue
+            name, pcpu_s = parts
+            try:
+                pcpu = float(pcpu_s)
+            except ValueError:
+                continue
+            if name and pcpu > 0.0:
+                items.append((name, pcpu))
+            if len(items) >= limit:
+                break
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return items
+
+
+def read_cpu_throttle_counts() -> dict[str, int]:
+    result: dict[str, int] = {}
+    base = Path("/sys/devices/system/cpu/cpu0/thermal_throttle")
+    for key, filename in (
+        ("package", "package_throttle_count"),
+        ("core", "core_throttle_count"),
+    ):
+        path = base / filename
+        try:
+            if path.exists():
+                result[key] = int(path.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            continue
+    return result
+
+
+def normalize_journal_unit(unit: str) -> str:
+    """Collapse ephemeral scopes and template instances into stable group names."""
+    if unit.startswith("app-Hyprland-"):
+        m = re.match(r"^app-Hyprland-(.+)-[0-9a-f]{6,}\.scope$", unit)
+        if m:
+            return m.group(1).replace("\\x2d", "-")
+    if re.match(r"^session-\d+\.scope$", unit):
+        return "session.scope"
+    if unit.startswith("polkit-agent-helper@"):
+        return "polkit-agent-helper"
+    m_tpl = re.match(r"^([^@]+)@.+\.(service|scope)$", unit)
+    if m_tpl:
+        return f"{m_tpl.group(1)}@.{m_tpl.group(2)}"
+    return unit
+
+
+def journal_message_signature(msg: str) -> str:
+    """Build a normalized prefix signature so identical errors share cooldowns."""
+    sig = msg.lower().strip()
+    sig = re.sub(r"\b0x[0-9a-f]+\b", "<hex>", sig)
+    sig = re.sub(r"\bpid\s*=?\s*\d+\b", "pid=<n>", sig)
+    sig = re.sub(r"\[\d+\]", "[<n>]", sig)
+    sig = re.sub(r"\s+", " ", sig)
+    return sig[:100]
+
+
+def format_cpu_temp_body(reason: str, fan_rpm: Any, pkg_throttle_delta: int | None) -> str:
+    fan_str = f"風扇 {fan_rpm} RPM" if fan_rpm is not None else "風扇 N/A"
+    throttle_str = f" | 本輪降頻 +{pkg_throttle_delta} 次" if pkg_throttle_delta else ""
+    body = f"{reason}（{fan_str}{throttle_str}）"
+    tops = top_cpu_processes(3)
+    if tops:
+        body += "\nTop CPU：" + ", ".join(f"{name}({pct:.0f}%)" for name, pct in tops)
+    return body
 
 
 def read_psi() -> dict[str, dict[str, float]]:
@@ -501,6 +580,7 @@ def collect_snapshot(cfg: dict[str, Any]) -> dict[str, Any]:
         "psi": read_psi(),
         "memory": read_meminfo(),
         "sensors": read_sensors(),
+        "throttle": read_cpu_throttle_counts(),
         "disks": read_disks(cfg.get("disk_paths", ["/", "/home"])),
         "btrfs": read_btrfs("/"),
         "failed_system": get_failed_units(user=False),
@@ -572,6 +652,11 @@ def evaluate_and_alert(
         state["last_run_at"] = dt.datetime.now().isoformat(timespec="seconds")
         snap = collect_snapshot(cfg)
         state["last_summary"] = snap
+        pkg_cnt = snap.get("throttle", {}).get("package")
+        if isinstance(pkg_cnt, int):
+            state["last_pkg_throttle_count"] = pkg_cnt
+        else:
+            state.pop("last_pkg_throttle_count", None)
         if init_only:
             if not dry_run:
                 save_state(state)
@@ -643,7 +728,7 @@ def evaluate_and_alert(
 
     ignore_res = [re.compile(p, re.IGNORECASE) for p in cfg.get("journal_ignore_patterns", [])]
     crit_kws = [k.lower() for k in cfg.get("journal_critical_keywords", [])]
-    j_groups: dict[str, list[tuple[bool, str]]] = {}
+    j_groups: dict[tuple[str, bool], list[str]] = {}
     for obj in j_entries:
         msg = obj.get("MESSAGE", "")
         if isinstance(msg, list):
@@ -653,22 +738,28 @@ def evaluate_and_alert(
             continue
         if any(rx.search(msg_s) for rx in ignore_res):
             continue
-        unit = str(obj.get("_SYSTEMD_USER_UNIT") or obj.get("_SYSTEMD_UNIT") or obj.get("SYSLOG_IDENTIFIER") or "journal")
+        raw_unit = str(
+            obj.get("_SYSTEMD_USER_UNIT")
+            or obj.get("_SYSTEMD_UNIT")
+            or obj.get("SYSLOG_IDENTIFIER")
+            or "journal"
+        )
+        unit_label = normalize_journal_unit(raw_unit)
         is_crit = any(kw in msg_s.lower() for kw in crit_kws)
-        j_groups.setdefault(unit, []).append((is_crit, msg_s))
+        j_groups.setdefault((unit_label, is_crit), []).append(msg_s)
 
-    for unit, items in j_groups.items():
-        has_crit = any(c for c, _ in items)
-        sample = next((m for c, m in items if c), items[0][1])
-        sample = sample.replace("\n", " ")[:140]
-        count = len(items)
-        urgency = "critical" if has_crit else "normal"
-        cooldown = int(cd["journal_critical"] if has_crit else cd["journal_err"])
-        prefix = "journal_crit" if has_crit else "journal_err"
+    for (unit_label, is_crit), msgs in j_groups.items():
+        sample = msgs[0].replace("\n", " ")[:140]
+        count = len(msgs)
+        urgency = "critical" if is_crit else "normal"
+        cooldown = int(cd["journal_critical"] if is_crit else cd["journal_err"])
+        prefix = "journal_crit" if is_crit else "journal_err"
+        sig = journal_message_signature(msgs[0])
+        sig_hash = hashlib.sha1(sig.encode("utf-8")).hexdigest()[:8]
         pending_alerts.append(
             (
-                f"{prefix}:{unit}",
-                f"日誌{'嚴重' if has_crit else ''}錯誤：{unit}",
+                f"{prefix}:{unit_label}:{sig_hash}",
+                f"日誌{'嚴重' if is_crit else ''}錯誤：{unit_label}",
                 f"新增 {count} 筆 error：{sample}",
                 urgency,
                 cooldown,
@@ -750,31 +841,73 @@ def evaluate_and_alert(
     cpu_c = sens.get("cpu_max_c")
     nvme_c = sens.get("nvme_max_c")
     fan_rpm = sens.get("fan1_rpm")
+    throttle = snap.get("throttle", {})
+    cur_pkg_throttle = throttle.get("package")
+    prev_pkg_throttle = state.get("last_pkg_throttle_count")
+    pkg_throttle_delta: int | None = None
+    if isinstance(cur_pkg_throttle, int):
+        if isinstance(prev_pkg_throttle, int) and cur_pkg_throttle >= prev_pkg_throttle:
+            pkg_throttle_delta = cur_pkg_throttle - prev_pkg_throttle
+        state["last_pkg_throttle_count"] = cur_pkg_throttle
+
     if cpu_c is not None:
-        if cpu_c >= th["cpu_temp_crit_c"]:
+        warn_sustain_req = max(1, int(sc.get("temp_warn", 2)))
+        crit_sustain_req = max(1, int(sc.get("temp_crit", 2)))
+        emergency_c = float(th.get("cpu_temp_emergency_c", 98.0))
+        if cpu_c >= emergency_c:
             bump_sustain(state, "cpu_temp_warn", True)
+            bump_sustain(state, "cpu_temp_crit", True)
             pending_alerts.append(
                 (
                     "temp:cpu:crit",
-                    f"CPU 過熱警報：{cpu_c:.0f}°C",
-                    f"已超過嚴重門檻 {th['cpu_temp_crit_c']:.0f}°C（風扇 {fan_rpm if fan_rpm is not None else 'N/A'} RPM）",
+                    f"CPU 嚴重過熱警報：{cpu_c:.0f}°C",
+                    format_cpu_temp_body(
+                        f"已達緊急門檻 {emergency_c:.0f}°C",
+                        fan_rpm,
+                        pkg_throttle_delta,
+                    ),
                     "critical",
                     int(cd["temp"]),
                 )
             )
-        elif bump_sustain(state, "cpu_temp_warn", cpu_c >= th["cpu_temp_warn_c"]) >= int(sc["temp_warn"]):
-            pending_alerts.append(
-                (
-                    "temp:cpu:warn",
-                    f"CPU 溫度偏高：{cpu_c:.0f}°C",
-                    f"持續高於 {th['cpu_temp_warn_c']:.0f}°C（風扇 {fan_rpm if fan_rpm is not None else 'N/A'} RPM）",
-                    "normal",
-                    int(cd["temp"]),
+        elif cpu_c >= th["cpu_temp_crit_c"]:
+            bump_sustain(state, "cpu_temp_warn", True)
+            if bump_sustain(state, "cpu_temp_crit", True) >= crit_sustain_req:
+                pending_alerts.append(
+                    (
+                        "temp:cpu:crit",
+                        f"CPU 過熱警報：{cpu_c:.0f}°C",
+                        format_cpu_temp_body(
+                            f"連續 {crit_sustain_req} 次超過嚴重門檻 {th['cpu_temp_crit_c']:.0f}°C",
+                            fan_rpm,
+                            pkg_throttle_delta,
+                        ),
+                        "critical",
+                        int(cd["temp"]),
+                    )
                 )
-            )
-        elif cpu_c < th["cpu_temp_warn_c"] - 5:
-            clear_cooldown(state, "temp:cpu:warn")
-            clear_cooldown(state, "temp:cpu:crit")
+        elif cpu_c >= th["cpu_temp_warn_c"]:
+            bump_sustain(state, "cpu_temp_crit", False)
+            if bump_sustain(state, "cpu_temp_warn", True) >= warn_sustain_req:
+                pending_alerts.append(
+                    (
+                        "temp:cpu:warn",
+                        f"CPU 溫度偏高：{cpu_c:.0f}°C",
+                        format_cpu_temp_body(
+                            f"持續高於 {th['cpu_temp_warn_c']:.0f}°C",
+                            fan_rpm,
+                            pkg_throttle_delta,
+                        ),
+                        "normal",
+                        int(cd["temp"]),
+                    )
+                )
+        else:
+            bump_sustain(state, "cpu_temp_crit", False)
+            bump_sustain(state, "cpu_temp_warn", False)
+            if cpu_c < th["cpu_temp_warn_c"] - 5:
+                clear_cooldown(state, "temp:cpu:warn")
+                clear_cooldown(state, "temp:cpu:crit")
 
         fan_zero_hot = fan_rpm == 0 and cpu_c >= th["fan_zero_temp_c"]
         if bump_sustain(state, "fan_zero", fan_zero_hot) >= int(sc["fan_zero"]):
@@ -942,6 +1075,11 @@ def print_status(cfg: dict[str, Any], state: dict[str, Any]) -> None:
     print(
         f"感測器：CPU 最高 {sens.get('cpu_max_c')}°C | NVMe {sens.get('nvme_max_c')}°C | 風扇 {sens.get('fan1_rpm')} RPM"
     )
+    throttle = snap.get("throttle", {})
+    if throttle:
+        print(
+            f"降頻累計（本次開機）：package={throttle.get('package', 'N/A')} 次 | core={throttle.get('core', 'N/A')} 次"
+        )
     for d in snap["disks"]:
         print(f"磁碟 {d['mount']}：{d['used_pct']:.0f}% 已用（剩餘 {d['avail_gib']} / {d['total_gib']} GiB）")
     if btrfs:
