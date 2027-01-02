@@ -1,5 +1,8 @@
 # Taiwan Omarchy Health Watch — Catch desktop slowdowns with zero tokens
 
+> **Maintenance status: frozen / 維護狀態：凍結。** No new features; security/dependency fixes only. For active development see [thorughbred78ai-svg.github.io](https://github.com/thorughbred78ai-svg/thorughbred78ai-svg.github.io) (project showcase). 本專案已凍結新功能，僅修安全與依賴問題；現役開發請見 [thorughbred78ai-svg.github.io](https://github.com/thorughbred78ai-svg/thorughbred78ai-svg.github.io)。
+
+
 <a id="english"></a>
 
 > **Pain point:** Linux desktops slow down without telling you why. This zero-token local monitor watches health every 60 seconds and alerts in the status bar — no cloud, no AI quota.
