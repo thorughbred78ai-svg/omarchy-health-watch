@@ -115,3 +115,6 @@ Edit `~/.config/omarchy-health-watch/config.json` (copied from [config/config.ex
 - 證據/PMTiles：非 GIS 服務，明示 cannot_judge（見 docs/FLAGSHIP-PARITY.md）。
 - 離線：本機監控完全離線運作，無 CDN/上游依賴。
 - MIT · HHHuang。無密鑰、無個資。
+
+
+Dual-licensed under MIT OR Apache-2.0; see `LICENSE` and `LICENSE-APACHE`. 本專案採 MIT OR Apache-2.0 雙授權。
